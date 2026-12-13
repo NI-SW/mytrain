@@ -1,67 +1,70 @@
-import transformers as tr
-from numpy import dtype
 import time
+from typing import cast
+
 import torch
-from transformers import StoppingCriteria, StoppingCriteriaList
+import transformers as tr
+from pathlib import Path
+from transformers import PreTrainedTokenizerBase
+extract_prompt = Path("system_prompt").read_text(encoding="utf-8")
+user_question = Path("user_prompt").read_text(encoding="utf-8")
 
-class StopOnEndStringEfficient(StoppingCriteria):
-    def __init__(self, tokenizer, stop_str="<end>", lookback_tokens=7):
-        self.tokenizer = tokenizer
-        self.stop_str = stop_str
-        self.lookback_tokens = lookback_tokens
+# 优先使用你微调/合并后的模型；如果没有，再改成基础模型。
+base_model = "./qwen-merged-model" # "./qwen-merged-model"  # 也可以改成 "Qwen/Qwen2.5-0.5B-Instruct"
+model = tr.AutoModelForCausalLM.from_pretrained(
+    base_model,
+    torch_dtype="auto",
+    device_map="auto",
+    trust_remote_code=True,
+)
+tokenizer = cast(
+    PreTrainedTokenizerBase,
+    cast(object, tr.AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)),
+)
 
-    def __call__(self, input_ids, scores, **kwargs):
-        # 只取最后 lookback_tokens 个 token 进行解码
-        last_tokens = input_ids[0][-self.lookback_tokens:]
-        tail_text = self.tokenizer.decode(last_tokens, skip_special_tokens=False)
-        return self.stop_str in tail_text
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
 
-# model = tr.AutoModel.from_pretrained("./trainllm/Qwen3.5-0.6B", dtype="auto")
-# model = tr.AutoModelForCausalLM.from_pretrained("./qwen-merged-model", dtype="auto")
-base_model="./qwen-merged-model"
-model = tr.AutoModelForCausalLM.from_pretrained(base_model, dtype="auto", device_map="auto")
-tokenizer = tr.AutoTokenizer.from_pretrained(base_model)
-print('model loaded')
-
-
-# create stop condition
-stopping_criteria = StoppingCriteriaList([StopOnEndStringEfficient(tokenizer, stop_str="<end>", lookback_tokens=8)])
+model.eval()
+print("model loaded")
 
 while(1):
     # 推理测试
     print("input q:")
     question=input()  #"i2Active是什么软件？" #"同步节点的数据端口如何修改？"
 
-    # 将数据格式化为模型可理解的对话模板
-    def format_example(example):
-        # Qwen模型的对话模板
-        text = f"<|im_start|>user\n{example['instruction']}\n<|im_end|>\n<|im_start|>assistant\n{example['output']}<|im_end|>"
-        return {"text": text}
+    messages = [
+        {"role": "system", "content": extract_prompt},
+        {"role": "user", "content": user_question},
+    ]
 
-    # inputs = tokenizer("如何调整全同步的性能？", return_tensors="pt")
-    # inputs = tokenizer("如何调整全同步的性能？", return_tensors="pt")
-    # prompt = f"你是一个AI助手，使用问题-答案对回答用户提出的问题，回答以\"<end>\"结束：问题：{question} 答案："
-    # print("quest::", prompt)
+    # messages = [
+    #     {"role": "system", "content": "你是hermes，一个智能助手，你清晰明了地回答用户提出的问题。"},
+    #     {"role": "user", "content": question},
+    # ]
 
-    prompt=f"<|im_start|>user\n{question}\n<|im_end|>\n"
+    prompt = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
     print(prompt)
 
     inputs = tokenizer(prompt, return_tensors="pt")
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
+    prompt_len = inputs["input_ids"].shape[-1]
 
     start = time.time()
 
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
-            max_new_tokens=100,      # 最多生成 500 个新 token
-            do_sample=True,          # 启用采样（让输出更随机）
-            temperature=0.3,         # 控制随机性（越低越确定）
-            top_p=0.95,               # 核采样
-            repetition_penalty=1.1,  # 避免重复
+            max_new_tokens=65535,
+            do_sample=True,
+            temperature=0.3,
+            top_p=0.95,
+            repetition_penalty=1.1,
             eos_token_id=tokenizer.eos_token_id,
-            pad_token_id=tokenizer.eos_token_id,  # 若有 pad token
-            stopping_criteria=stopping_criteria,
+            pad_token_id=tokenizer.pad_token_id,
         )
     end = time.time()
 
@@ -69,7 +72,7 @@ while(1):
     print('100tk use time: ', usetime, 's')
     print('avg: ', 100/usetime, 's')
 
-    response = tokenizer.decode(outputs[0], skip_special_tokens=True)
+    response = tokenizer.decode(outputs[0][prompt_len:], skip_special_tokens=True)
     print(response)
 
 
